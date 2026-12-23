@@ -1,0 +1,15 @@
+# local layout configs and device data (may contain personal app lists / UDIDs)
+layout.json
+usage*.json
+backups/
+*.backup.json
+
+# python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+
+# macOS
+.DS_Store

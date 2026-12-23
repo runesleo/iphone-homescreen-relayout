@@ -1,0 +1,99 @@
+{
+  "_comment": "Copy to layout.json and edit. Keys are folder names; values are app bundle identifiers. Apps not listed anywhere land in the 'Other' folder. 'loose' lists apps kept outside folders on the first page. 'usage' optionally points to a JSON of {bundle_id: {launch: count}} used to sort apps inside each folder by usage.",
+  "loose": [],
+  "pages": [
+    [
+      "Social",
+      "AI",
+      "Productivity",
+      "Finance",
+      "Tools"
+    ],
+    [
+      "Shopping",
+      "Travel",
+      "Media",
+      "Reading",
+      "Health",
+      "Games",
+      "Developer"
+    ]
+  ],
+  "folders": {
+    "Social": [
+      "com.apple.MobileSMS",
+      "com.apple.mobilephone",
+      "com.tencent.xin",
+      "com.atebits.Tweetie2",
+      "com.burbn.instagram",
+      "ph.telegra.Telegraph",
+      "net.whatsapp.WhatsApp"
+    ],
+    "AI": [
+      "com.openai.chat",
+      "com.anthropic.claude",
+      "com.google.gemini",
+      "ai.x.grok",
+      "com.microsoft.copilot"
+    ],
+    "Productivity": [
+      "com.apple.mobilemail",
+      "com.apple.mobilecal",
+      "com.apple.mobilenotes",
+      "com.apple.reminders",
+      "com.apple.DocumentsApp",
+      "com.apple.shortcuts",
+      "com.tinyspeck.chatlyio",
+      "com.microsoft.Office.Outlook"
+    ],
+    "Finance": [
+      "com.apple.Passbook",
+      "com.alipay.iphoneclient",
+      "com.paypal.ppclient"
+    ],
+    "Tools": [
+      "com.apple.Preferences",
+      "com.apple.AppStore",
+      "com.apple.mobilesafari",
+      "com.apple.mobiletimer",
+      "com.apple.calculator",
+      "com.apple.weather",
+      "com.apple.compass",
+      "com.apple.findmy",
+      "com.apple.Passwords",
+      "com.apple.Magnifier"
+    ],
+    "Shopping": [
+      "com.amazon.Amazon",
+      "com.taobao.taobao4iphone",
+      "com.360buy.jdmobile"
+    ],
+    "Travel": [
+      "com.apple.Maps",
+      "com.google.Maps",
+      "com.ubercab.UberClient"
+    ],
+    "Media": [
+      "com.apple.mobileslideshow",
+      "com.apple.camera",
+      "com.apple.Music",
+      "com.google.ios.youtube",
+      "com.netflix.Netflix",
+      "com.spotify.client"
+    ],
+    "Reading": [
+      "com.apple.news",
+      "com.apple.iBooks",
+      "com.apple.podcasts"
+    ],
+    "Health": [
+      "com.apple.Health",
+      "com.apple.Fitness",
+      "com.apple.watch"
+    ],
+    "Games": [],
+    "Developer": [
+      "com.apple.TestFlight"
+    ]
+  }
+}
