@@ -30,15 +30,22 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import math
 import os
 import platform
-import sys
+import re
+import tempfile
 import time
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PAGE_SLOTS = 24
 FOLDER_PAGE_SLOTS = 9
+CATCH_ALLS = {
+    "other_folder": "Other",
+    "offloaded_folder": "Offloaded",
+    "webclips_folder": "Web Clips",
+}
 
 
 # ---------------------------------------------------------------- layout logic
@@ -54,60 +61,166 @@ def walk(items, sink):
             sink.append(i)
 
 
+def identifier(value):
+    return value if isinstance(value, str) and value.strip() else None
+
+
 def icon_id(i):
-    return i.get("bundleIdentifier") or i.get("displayIdentifier")
+    bundle = identifier(i.get("bundleIdentifier"))
+    display = identifier(i.get("displayIdentifier"))
+    if i.get("webClipURL") and (bundle or display):
+        return (bundle, display, i["webClipURL"])
+    return bundle or display
 
 
 def chunk(icons, n):
     return [icons[k:k + n] for k in range(0, len(icons), n)] or [[]]
 
 
-def count_icons(state):
-    ids = set()
-    for page in state:
+def index_icons(pages):
+    by_id = {}
+    for page in pages:
         found = []
         walk(page, found)
-        ids.update(icon_id(i) for i in found)
-    return len(ids)
+        for icon in found:
+            # Only keyed apps can be duplicates. Keep each anonymous icon in order.
+            key = icon_id(icon) or object()
+            if key not in by_id or icon.get("displayName"):
+                by_id[key] = icon
+    return by_id
+
+
+def count_icons(state):
+    return len(index_icons(state))
+
+
+def validate_state(state):
+    def validate_page(page, location, in_folder=False):
+        if not isinstance(page, list):
+            raise SystemExit(f"error: {location} must be a list of icon objects")
+        for item in page:
+            if not isinstance(item, dict):
+                raise SystemExit(f"error: {location} must be a list of icon objects")
+            if item.get("listType") != "folder":
+                continue
+            if in_folder:
+                raise SystemExit(f"error: nested folder in {location}")
+            if "gridSize" in item:
+                raise SystemExit(f"error: folder in {location} cannot have gridSize")
+            pages = item.get("iconLists")
+            if not isinstance(pages, list):
+                raise SystemExit(f"error: folder in {location} requires an iconLists list")
+            for n, child_page in enumerate(pages):
+                validate_page(child_page, f"{location} folder page {n}", in_folder=True)
+
+    if not isinstance(state, list) or not state:
+        raise SystemExit("error: expected a non-empty list of pages starting with the Dock")
+    for n, page in enumerate(state):
+        validate_page(page, f"state page {n}")
+
+
+def validate_config(config):
+    def valid_name(name):
+        return isinstance(name, str) and bool(name.strip())
+
+    def valid_ids(items):
+        return isinstance(items, list) and all(valid_name(i) for i in items)
+
+    if not isinstance(config, dict):
+        raise SystemExit("error: layout config must be a JSON object")
+    if not isinstance(config.get("pages"), list):
+        raise SystemExit("error: pages must be a list of lists of folder names")
+    listed = set()
+    for n, page in enumerate(config["pages"], 1):
+        if not isinstance(page, list) or not all(valid_name(name) for name in page):
+            raise SystemExit(f"error: pages entry {n} must be a list of non-empty folder names")
+        for name in page:
+            if name in listed:
+                raise SystemExit(f"error: duplicate folder in pages: {name}")
+            listed.add(name)
+
+    if not isinstance(config.get("folders"), dict):
+        raise SystemExit("error: folders must be a JSON object")
+    assigned = {}
+    for name, ids in config["folders"].items():
+        if not valid_name(name):
+            raise SystemExit("error: folders must have non-empty string keys")
+        if not valid_ids(ids):
+            raise SystemExit(f"error: folders[{name!r}] must be a list of non-empty app ID strings")
+        for bid in ids:
+            previous = assigned.setdefault(bid, name)
+            if previous != name:
+                raise SystemExit(f"error: bundle ID {bid!r} assigned to both {previous!r} and {name!r}")
+    if not valid_ids(config.get("loose", [])):
+        raise SystemExit("error: loose must be a list of non-empty app ID strings")
+    if config.get("usage") is not None and not isinstance(config["usage"], str):
+        raise SystemExit("error: usage must be a path string or null")
+    for key, default in CATCH_ALLS.items():
+        name = config.get(key, default)
+        if not valid_name(name):
+            raise SystemExit(f"error: {key} must be a non-empty string")
+        listed.add(name)
+    missing = config["folders"].keys() - listed
+    if missing:
+        raise SystemExit("error: folders missing from pages: " + ", ".join(sorted(missing)))
+
+
+def validate_usage(usage):
+    if not isinstance(usage, dict):
+        raise SystemExit("error: usage must be a JSON object mapping app IDs to launch data")
+
+
+def launch_count(entry):
+    value = entry.get("launch") if isinstance(entry, dict) else None
+    if type(value) is int or (type(value) is float and math.isfinite(value)):
+        return value
+    return 0
 
 
 def load_json(path):
-    with open(path, encoding="utf-8") as f:
-        return json.load(f)
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise SystemExit(f"error: cannot read JSON from {path}: {exc}") from exc
 
 
 def save_json(path, data):
-    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=1, default=str)
+    directory = os.path.dirname(os.path.abspath(path))
+    os.makedirs(directory, exist_ok=True)
+    tmp = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=directory, delete=False)
+    try:
+        with tmp:
+            json.dump(data, tmp, ensure_ascii=False, indent=1, default=str)
+            tmp.flush()
+        os.replace(tmp.name, path)
+    except BaseException:
+        with suppress(FileNotFoundError):
+            os.unlink(tmp.name)
+        raise
 
 
 def build(state, config, usage):
-    """Return (new_state, folders, total_icon_count)."""
-    other = config.get("other_folder", "Other")
-    offloaded = config.get("offloaded_folder", "Offloaded")
-    webclips = config.get("webclips_folder", "Web Clips")
+    """Return (new_state, folders, non_dock_icon_count)."""
+    validate_state(state)
+    validate_config(config)
+    validate_usage(usage)
+    other, offloaded, webclips = (config.get(k, v) for k, v in CATCH_ALLS.items())
 
     dock = state[0]
-    widgets_page = [i for i in state[1] if isinstance(i, dict) and "gridSize" in i] if len(state) > 1 else []
-    icons = []
-    for page in state[1:]:
-        walk(page, icons)
-
-    by_id = {}
-    for i in icons:
-        bid = icon_id(i)
-        # the same app can appear twice; prefer the entry that carries a display name
-        if bid not in by_id or i.get("displayName"):
-            by_id[bid] = i
-
-    dock_ids = {icon_id(i) for i in dock}
+    dock_icons = []
+    walk(dock, dock_icons)
+    dock_ids = {bid for i in dock_icons if (bid := icon_id(i))}
+    widgets_page = [i for i in state[1] if "gridSize" in i] if len(state) > 1 else []
+    by_id = index_icons(state[1:])
     home = {b: name for name, ids in config["folders"].items() for b in ids}
-    loose_ids = [b for b in config.get("loose", []) if b in by_id]
+    loose_ids = [b for b in dict.fromkeys(config.get("loose", []))
+                 if b in by_id and b not in dock_ids]
 
     folders = {name: [] for page in config["pages"] for name in page}
-    for extra in (other, offloaded, webclips):
-        folders.setdefault(extra, [])
+    trailing = [name for name in dict.fromkeys((other, offloaded, webclips)) if name not in folders]
+    for name in trailing:
+        folders[name] = []
 
     for bid, i in by_id.items():
         if bid in dock_ids or bid in loose_ids:
@@ -116,7 +229,7 @@ def build(state, config, usage):
             folders[webclips].append(i)
         elif bid in home:
             folders[home[bid]].append(i)
-        elif not i.get("bundleIdentifier"):
+        elif not identifier(i.get("bundleIdentifier")):
             folders[offloaded].append(i)
         else:
             folders[other].append(i)
@@ -124,7 +237,7 @@ def build(state, config, usage):
     order = {b: n for n, b in enumerate(home)}
     for name, items in folders.items():
         if name != webclips:
-            items.sort(key=lambda i: (-usage.get(icon_id(i), {}).get("launch", 0),
+            items.sort(key=lambda i: (-launch_count(usage.get(icon_id(i))),
                                       order.get(icon_id(i), 999),
                                       i.get("displayName") or ""))
 
@@ -132,13 +245,19 @@ def build(state, config, usage):
         return {"displayName": name, "listType": "folder",
                 "iconLists": chunk(folders[name], FOLDER_PAGE_SLOTS)}
 
-    pages = [[by_id[b] for b in loose_ids]]
+    pages = [[by_id[b] for b in loose_ids]] if loose_ids else []
     for page_names in config["pages"]:
-        if len(pages) > 1 or len(pages[0]) + len(page_names) > PAGE_SLOTS:
-            pages.append([])
-        pages[-1].extend(folder(n) for n in page_names if folders[n])
-    for extra in (other, offloaded, webclips):
+        items = [folder(n) for n in page_names if folders[n]]
+        if not items:
+            continue
+        if len(pages) == 1 and len(pages[0]) + len(items) <= PAGE_SLOTS:
+            pages[0].extend(items)
+        else:
+            pages.append(items)
+    for extra in trailing:
         if folders[extra]:
+            if not pages or len(pages[-1]) >= PAGE_SLOTS:
+                pages.append([])
             pages[-1].append(folder(extra))
     for p in pages:
         if len(p) > PAGE_SLOTS:
@@ -146,7 +265,8 @@ def build(state, config, usage):
                              "split folders across pages")
 
     head = [dock] + ([widgets_page] if widgets_page else [])
-    return head + pages, folders, len(by_id)
+    total = len(loose_ids) + sum(map(len, folders.values()))
+    return head + pages, folders, total
 
 
 def describe(state, folders, total, config):
@@ -227,7 +347,14 @@ async def resolve_udid(udid, wireless):
 
 def backup_path(backup_dir, udid, tag):
     stamp = time.strftime("%Y%m%d-%H%M%S")
-    return os.path.join(backup_dir, f"homescreen-{udid[-6:]}-{tag}-{stamp}.json")
+    device = re.sub(r"[^A-Za-z0-9_-]", "_", udid[-6:] or "device")
+    base = os.path.join(backup_dir, f"homescreen-{device}-{tag}-{stamp}")
+    path = base + ".json"
+    suffix = 0
+    while os.path.exists(path):
+        suffix += 1
+        path = f"{base}-{suffix}.json"
+    return path
 
 
 async def run(args):
@@ -236,28 +363,12 @@ async def run(args):
             print(d["udid"], d["via"], d.get("name") or "")
         return
 
-    udid = await resolve_udid(args.udid, args.wireless)
-
-    async with open_springboard(udid, args.wireless) as sb:
-        if args.command == "restore":
-            current = await sb.get_icon_state()
-            path = backup_path(args.backup_dir, udid, "before-restore")
-            save_json(path, current)
-            print("backup of current layout:", path)
-            await sb.set_icon_state(load_json(args.backup))
-            after = await sb.get_icon_state()
-            print(f"restored {args.backup}; icons now: {count_icons(after)}")
-            return
-
-        state = await sb.get_icon_state()
-
-        if args.command == "backup":
-            path = args.out or backup_path(args.backup_dir, udid, "backup")
-            save_json(path, state)
-            print("saved:", path, "| icons:", count_icons(state))
-            return
-
+    if args.command == "restore":
+        restore_state = load_json(args.backup)
+        validate_state(restore_state)
+    elif args.command in ("plan", "apply"):
         config = load_json(args.layout)
+        validate_config(config)
         usage = {}
         if config.get("usage"):
             upath = config["usage"]
@@ -265,6 +376,30 @@ async def run(args):
                 upath = os.path.join(os.path.dirname(os.path.abspath(args.layout)), upath)
             if os.path.exists(upath):
                 usage = load_json(upath)
+                validate_usage(usage)
+
+    udid = await resolve_udid(args.udid, args.wireless)
+
+    async with open_springboard(udid, args.wireless) as sb:
+        if args.command == "restore":
+            current = await sb.get_icon_state()
+            validate_state(current)
+            path = backup_path(args.backup_dir, udid, "before-restore")
+            save_json(path, current)
+            print("backup of current layout:", path)
+            await sb.set_icon_state(restore_state)
+            after = await sb.get_icon_state()
+            print(f"restored {args.backup}; icons now: {count_icons(after)}")
+            return
+
+        state = await sb.get_icon_state()
+
+        if args.command == "backup":
+            validate_state(state)
+            path = args.out or backup_path(args.backup_dir, udid, "backup")
+            save_json(path, state)
+            print("saved:", path, "| icons:", count_icons(state))
+            return
 
         pages, folders, total = build(state, config, usage)
         print(f"current layout: {len(state) - 1} page(s) + dock, {count_icons(state)} icons")
